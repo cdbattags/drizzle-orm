@@ -15,12 +15,15 @@ export interface SurrealDBDialectConfig {
 	casing?: Casing;
 }
 
+export type SurrealDBReturnMode = 'none' | 'before' | 'after' | 'diff';
+
 export interface SurrealDBDeleteConfig {
 	table: SurrealDBTable;
 	where?: SQL;
 	returning?: SelectedFieldsOrdered;
+	returnMode?: SurrealDBReturnMode;
 	withList?: Subquery[];
-	limit?: number;
+	limit?: number | Placeholder;
 	orderBy?: (SurrealDBColumn | SQL | SQL.Aliased)[];
 }
 
@@ -30,15 +33,18 @@ export interface SurrealDBInsertConfig {
 	withList?: Subquery[];
 	onConflict?: SQL;
 	returning?: SelectedFieldsOrdered;
+	returnMode?: SurrealDBReturnMode;
 }
 
 export interface SurrealDBUpdateConfig {
 	table: SurrealDBTable;
 	set: UpdateSet;
+	updateMode?: 'set' | 'content' | 'merge';
 	where?: SQL;
 	returning?: SelectedFieldsOrdered;
+	returnMode?: SurrealDBReturnMode;
 	withList?: Subquery[];
-	limit?: number;
+	limit?: number | Placeholder;
 	orderBy?: (SurrealDBColumn | SQL | SQL.Aliased)[];
 }
 
@@ -78,16 +84,28 @@ export class SurrealDBDialect {
 		return sql.join(withSqlChunks);
 	}
 
-	buildDeleteQuery({ table, where, returning, withList }: SurrealDBDeleteConfig): SQL {
+	buildDeleteQuery({ table, where, returning, returnMode, withList, limit, orderBy }: SurrealDBDeleteConfig): SQL {
 		const withSql = this.buildWithCTE(withList);
 
-		const returningSql = returning
-			? sql` return ${this.buildSelection(returning, { isSingleTable: true })}`
-			: undefined;
+		const returningSql = this.buildReturning(returning, returnMode);
 
 		const whereSql = where ? sql` where ${where}` : undefined;
+		const orderBySql = this.buildOrderBy(orderBy);
+		const limitSql = this.buildLimit(limit);
 
-		return sql`${withSql}delete from ${table}${whereSql}${returningSql}`;
+		return sql`${withSql}delete from ${table}${whereSql}${orderBySql}${limitSql}${returningSql}`;
+	}
+
+	private buildReturning(
+		returning: SelectedFieldsOrdered | undefined,
+		returnMode: SurrealDBReturnMode | undefined,
+	): SQL | undefined {
+		if (returnMode === 'none') return sql` return none`;
+		if (returnMode === 'before') return sql` return before`;
+		if (returnMode === 'after') return sql` return after`;
+		if (returnMode === 'diff') return sql` return diff`;
+		if (returning?.length) return sql` return ${this.buildSelection(returning, { isSingleTable: true })}`;
+		return undefined;
 	}
 
 	buildUpdateSet(table: SurrealDBTable, set: UpdateSet): SQL {
@@ -112,18 +130,39 @@ export class SurrealDBDialect {
 		}));
 	}
 
-	buildUpdateQuery({ table, set, where, returning, withList }: SurrealDBUpdateConfig): SQL {
+	buildUpdateQuery({ table, set, updateMode = 'set', where, returning, returnMode, withList, limit, orderBy }: SurrealDBUpdateConfig): SQL {
 		const withSql = this.buildWithCTE(withList);
 
-		const setSql = this.buildUpdateSet(table, set);
+		const setClause = updateMode === 'set'
+			? this.buildUpdateSet(table, set)
+			: this.buildUpdateRecord(table, set, updateMode);
 
-		const returningSql = returning
-			? sql` return ${this.buildSelection(returning, { isSingleTable: true })}`
-			: undefined;
+		const updateClause = updateMode === 'set'
+			? sql` set ${setClause}`
+			: sql` ${sql.raw(updateMode)} ${setClause}`;
+
+		const returningSql = this.buildReturning(returning, returnMode);
 
 		const whereSql = where ? sql` where ${where}` : undefined;
+		const orderBySql = this.buildOrderBy(orderBy);
+		const limitSql = this.buildLimit(limit);
 
-		return sql`${withSql}update ${table} set ${setSql}${whereSql}${returningSql}`;
+		return sql`${withSql}update ${table}${updateClause}${whereSql}${orderBySql}${limitSql}${returningSql}`;
+	}
+
+	private buildUpdateRecord(table: SurrealDBTable, set: UpdateSet, _mode: 'content' | 'merge'): SQL {
+		const tableColumns = table[Table.Symbol.Columns];
+		const columnNames = Object.keys(tableColumns).filter((colName) =>
+			set[colName] !== undefined || tableColumns[colName]?.onUpdateFn !== undefined
+		);
+		const entries = columnNames.map((colName, i) => {
+			const col = tableColumns[colName]!;
+			const onUpdateFnResult = col.onUpdateFn?.();
+			const value = set[colName] ?? (is(onUpdateFnResult, SQL) ? onUpdateFnResult : sql.param(onUpdateFnResult, col));
+			const key = sql.identifier(this.casing.getColumnCasing(col));
+			return sql`${key}: ${value}`;
+		});
+		return sql`{ ${sql.join(entries, sql`, `)} }`;
 	}
 
 	buildSelection(
@@ -194,6 +233,8 @@ export class SurrealDBDialect {
 		orderBy,
 		groupBy,
 		distinct,
+		only,
+		setOperators,
 	}: SurrealDBSelectConfig): SQL {
 		const fieldsList = fieldsFlat ?? orderSelectedFields<SurrealDBColumn>(fields);
 
@@ -235,13 +276,78 @@ export class SurrealDBDialect {
 		const limitSql = this.buildLimit(limit);
 		const offsetSql = this.buildOffset(offset);
 
-		return sql`${withSql}select${distinctSql} ${selection} from ${tableSql}${joinsSql}${whereSql}${groupBySql}${havingSql}${orderBySql}${limitSql}${offsetSql}`;
+		const onlySql = only ? sql`only ` : undefined;
+
+		const finalQuery = sql`${withSql}select${distinctSql} ${selection} from ${onlySql}${tableSql}${joinsSql}${whereSql}${groupBySql}${havingSql}${orderBySql}${limitSql}${offsetSql}`;
+
+		if (setOperators.length > 0) {
+			return this.buildSetOperations(finalQuery, setOperators);
+		}
+
+		return finalQuery;
 	}
 
-	buildInsertQuery({ table, values, returning, withList }: SurrealDBInsertConfig): SQL {
+	buildSetOperations(leftSelect: SQL, setOperators: SurrealDBSelectConfig['setOperators']): SQL {
+		const [setOperator, ...rest] = setOperators;
+
+		if (!setOperator) {
+			throw new Error('Cannot pass undefined values to any set operator');
+		}
+
+		if (rest.length === 0) {
+			return this.buildSetOperationQuery({ leftSelect, setOperator });
+		}
+
+		return this.buildSetOperations(
+			this.buildSetOperationQuery({ leftSelect, setOperator }),
+			rest,
+		);
+	}
+
+	buildSetOperationQuery({
+		leftSelect,
+		setOperator: { type, isAll, rightSelect, limit, orderBy, offset },
+	}: { leftSelect: SQL; setOperator: SurrealDBSelectConfig['setOperators'][number] }): SQL {
+		const leftChunk = sql`(${leftSelect.getSQL()}) `;
+		const rightChunk = sql`(${rightSelect.getSQL()})`;
+
+		let orderBySql;
+		if (orderBy && orderBy.length > 0) {
+			const orderByValues: SQL[] = [];
+
+			for (const orderByUnit of orderBy) {
+				if (is(orderByUnit, Column)) {
+					orderByValues.push(sql`${sql.identifier(this.casing.getColumnCasing(orderByUnit))}`);
+				} else if (is(orderByUnit, SQL)) {
+					for (let i = 0; i < orderByUnit.queryChunks.length; i++) {
+						const chunk = orderByUnit.queryChunks[i];
+						if (is(chunk, Column)) {
+							orderByUnit.queryChunks[i] = sql.identifier(this.casing.getColumnCasing(chunk));
+						}
+					}
+					orderByValues.push(sql`${orderByUnit}`);
+				} else {
+					orderByValues.push(sql`${orderByUnit}`);
+				}
+			}
+
+			orderBySql = sql` order by ${sql.join(orderByValues, sql`, `)} `;
+		}
+
+		const limitSql = typeof limit === 'object' || (typeof limit === 'number' && limit >= 0)
+			? sql` limit ${limit}`
+			: undefined;
+
+		const operatorChunk = sql.raw(`${type} ${isAll ? 'all ' : ''}`);
+
+		const offsetSql = offset ? sql` start ${offset}` : undefined;
+
+		return sql`${leftChunk}${operatorChunk}${rightChunk}${orderBySql}${limitSql}${offsetSql}`;
+	}
+
+	buildInsertQuery({ table, values, returning, returnMode, withList }: SurrealDBInsertConfig): SQL {
 		const withSql = this.buildWithCTE(withList);
 
-		const isSingleValue = values.length === 1;
 		const valuesSqlList: ((SQLChunk | SQL)[] | SQL)[] = [];
 		const columns: Record<string, SurrealDBColumn> = table[Table.Symbol.Columns];
 
@@ -268,9 +374,7 @@ export class SurrealDBDialect {
 			valuesSqlList.push(valueList);
 		}
 
-		const returningSql = returning
-			? sql` return ${this.buildSelection(returning, { isSingleTable: true })}`
-			: undefined;
+		const returningSql = this.buildReturning(returning, returnMode);
 
 		const valuesSql = sql.join(
 			valuesSqlList.map((row) => {
@@ -283,6 +387,74 @@ export class SurrealDBDialect {
 		);
 
 		return sql`${withSql}insert into ${table} (${sql.join(insertOrder, sql`, `)}) values ${valuesSql}${returningSql}`;
+	}
+
+	buildUpsertQuery({ table, values, where, returning, returnMode }: {
+		table: SurrealDBTable;
+		values: Record<string, SQL | Param>[];
+		where?: SQL;
+		returning?: SelectedFieldsOrdered;
+		returnMode?: SurrealDBReturnMode;
+	}): SQL {
+		const columns: Record<string, SurrealDBColumn> = table[Table.Symbol.Columns];
+		const colEntries: [string, SurrealDBColumn][] = Object.entries(columns);
+		const insertOrder = colEntries.map(([, column]) => sql.identifier(this.casing.getColumnCasing(column)));
+
+		const valuesSqlList: ((SQLChunk | SQL)[] | SQL)[] = [];
+		for (const value of values) {
+			const valueList: (SQLChunk | SQL)[] = [];
+			for (const [fieldName, col] of colEntries) {
+				const colValue = value[fieldName];
+				if (colValue === undefined || (is(colValue, Param) && colValue.value === undefined)) {
+					if (col.defaultFn !== undefined) {
+						const defaultFnResult = col.defaultFn();
+						const defaultValue = is(defaultFnResult, SQL) ? defaultFnResult : sql.param(defaultFnResult, col);
+						valueList.push(defaultValue);
+					} else {
+						valueList.push(sql`null`);
+					}
+				} else {
+					valueList.push(colValue);
+				}
+			}
+			valuesSqlList.push(valueList);
+		}
+
+		const valuesSql = sql.join(
+			valuesSqlList.map((row) => {
+				if (Array.isArray(row)) {
+					return sql`(${sql.join(row, sql`, `)})`;
+				}
+				return row;
+			}),
+			sql`, `,
+		);
+
+		const returningSql = this.buildReturning(returning, returnMode);
+		const whereSql = where ? sql` where ${where}` : undefined;
+
+		return sql`upsert into ${table} (${sql.join(insertOrder, sql`, `)}) values ${valuesSql}${whereSql}${returningSql}`;
+	}
+
+	buildRelateQuery({ from, relation, to, content, returning, returnMode }: {
+		from: SQL;
+		relation: SurrealDBTable;
+		to: SQL;
+		content?: Record<string, SQL | Param>;
+		returning?: SelectedFieldsOrdered;
+		returnMode?: SurrealDBReturnMode;
+	}): SQL {
+		const contentSql = content ? sql` content ${this.buildRecordLiteral(content)}` : undefined;
+		const returningSql = this.buildReturning(returning, returnMode);
+
+		return sql`relate ${from} -> ${relation} -> ${to}${contentSql}${returningSql}`;
+	}
+
+	private buildRecordLiteral(record: Record<string, SQL | Param>): SQL {
+		const entries = Object.entries(record).map(([key, value]) => {
+			return sql`${sql.identifier(key)}: ${value}`;
+		});
+		return sql`{ ${sql.join(entries, sql`, `)} }`;
 	}
 
 	sqlToQuery(sql: SQL, invokeSource?: 'indexes' | undefined): QueryWithTypings {
