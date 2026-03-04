@@ -5,5 +5,7 @@ export * from './custom.ts';
 export * from './datetime.ts';
 export * from './float.ts';
 export * from './int.ts';
+export * from './nested-object.ts';
 export * from './object.ts';
+export * from './record-id.ts';
 export * from './string.ts';
